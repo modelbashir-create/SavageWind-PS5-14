@@ -1,38 +1,212 @@
-name: PS5 release
-
+name: PS5 save test
 on:
   push:
-    tags: ['ps5-v*']
+    branches: [build/ps5-save-retry]
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: savagewind-ps5-release
-  cancel-in-progress: false
-
+env:
+  LLVM_CONFIG: /usr/bin/llvm-config-18
+  LLVM_JOBS: 4
+  JOBS: 4
+  PYTHON: python3
+  CC: clang-18
+  CXX: clang++-18
 jobs:
-  release:
-    if: github.repository == 'bizkut/SavageWindRecomp'
-    runs-on: [self-hosted, Linux, X64, savagewind-ps5]
-    timeout-minutes: 720
-    permissions:
-      contents: write
+  llvm:
+    if: github.repository == 'modelbashir-create/SavageWind-PS5-14'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
     steps:
-      - name: Validate release tag
-        if: github.ref_type == 'tag'
-        env:
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          [[ "$REF_NAME" =~ ^ps5-v[0-9][A-Za-z0-9._+-]*$ ]] || {
-            echo 'Invalid PS5 release tag.' >&2; exit 1;
-          }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v6
         with:
-          clean: false
           persist-credentials: false
-          fetch-depth: 0
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18-dev lld-18 libclang-rt-18-dev ninja-build nasm yasm rsync zstd cmake zlib1g-dev
+          df -h .
+      - name: Refuse private game inputs and generated game code
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path.cwd()
+          for directory, dirs, files in os.walk(root, followlinks=False):
+              rel = Path(directory).relative_to(root)
+              if not rel.parts:
+                  dirs[:] = [d for d in dirs if d != '.git']
+              for name in dirs:
+                  path = rel / name
+                  if len(path.parts) == 1 and (name in {'input', 'extracted', 'generated', 'keys', 'dump'}
+                                               or name.startswith(('extracted-', 'generated-'))):
+                      raise SystemExit(f'Private game directory in workspace: {path}')
+              for name in files:
+                  path = rel / name
+                  low = name.lower()
+                  if (low.endswith(('.nsp', '.xci', '.nca', '.nsz', '.xcz', '.keys'))
+                      or low in {'main.npdm', 'libgamecode.a'}
+                      or re.fullmatch(r'(main|sdk|subsdk\d+)_\d+\.c', low)):
+                      raise SystemExit(f'Private game file in workspace: {path}')
+                  if not (root / path).is_symlink():
+                      with (root / path).open('rb') as f:
+                          if f.read(4) == b'NSO0':
+                              raise SystemExit(f'Private NSO in workspace: {path}')
+          PY
+      - name: Prepare pinned dependencies
+        run: |
+          set -euo pipefail
+          parent=$(dirname "$GITHUB_WORKSPACE")
+          checkout() {
+            local path=$1 url=$2 revision=$3
+            if [[ ! -d "$path/.git" ]]; then
+              git init "$path"
+              git -C "$path" remote add origin "$url"
+            fi
+            git -C "$path" fetch --depth 1 origin "$revision"
+            git -C "$path" checkout --detach --force "$revision"
+          }
+          mkdir -p "$parent/forever"
+          checkout "$parent/forever/PS5_PayloadSDK" https://github.com/bizkut/ps5-forever-sdk.git \
+            "$(awk '$1 == "payload-sdk" { print $3 }' ps5/deps.lock)"
+          bash ps5/tools/setup-deps.sh
+      - uses: actions/cache@v5
+        id: libs
+        with:
+          path: build/ps5/llvm
+          key: ps5-llvm-18-v1-${{ hashFiles('ps5/deps.lock', 'ps5/tools/build-llvm-ps5.sh', 'ps5/patches/llvm*') }}
+      - name: Cross-compile LLVM and Clang for the title
+        if: steps.libs.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # The hosted runner needs only table generators on the host. Build the full target list.
+          sed -i 's/--target llvm-tblgen clang-tblgen .* llvm-config$/--target llvm-tblgen clang-tblgen llvm-config/' ps5/tools/build-llvm-ps5.sh
+          bash ps5/tools/build-llvm-ps5.sh
+          cd build/ps5/llvm
+          mkdir -p keep/target keep/llvm-project-18.1.8.src/{clang,llvm}
+          cp -a target/{include,lib} keep/target/
+          mkdir -p keep/target/tools/clang
+          cp -a target/tools/clang/include keep/target/tools/clang/
+          for d in clang llvm; do cp -a llvm-project-18.1.8.src/$d/include keep/llvm-project-18.1.8.src/$d/; done
+          cp llvm-project-18.1.8.src/llvm/LICENSE.TXT keep/llvm-project-18.1.8.src/llvm/
+          mv keep ../llvm-keep
+          cd ..
+          mv llvm llvm-work
+          mv llvm-keep llvm
+          find llvm -type f -print0 | sort -z | xargs -0 sha256sum > llvm.sha
+          mv llvm.sha llvm/
+  graphics:
+    if: github.repository == 'modelbashir-create/SavageWind-PS5-14'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18-dev lld-18 libclang-rt-18-dev ninja-build nasm yasm rsync zstd cmake zlib1g-dev
+          df -h .
+      - name: Refuse private game inputs and generated game code
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          root = Path.cwd()
+          for directory, dirs, files in os.walk(root, followlinks=False):
+              rel = Path(directory).relative_to(root)
+              if not rel.parts:
+                  dirs[:] = [d for d in dirs if d != '.git']
+              for name in dirs:
+                  path = rel / name
+                  if len(path.parts) == 1 and (name in {'input', 'extracted', 'generated', 'keys', 'dump'}
+                                               or name.startswith(('extracted-', 'generated-'))):
+                      raise SystemExit(f'Private game directory in workspace: {path}')
+              for name in files:
+                  path = rel / name
+                  low = name.lower()
+                  if (low.endswith(('.nsp', '.xci', '.nca', '.nsz', '.xcz', '.keys'))
+                      or low in {'main.npdm', 'libgamecode.a'}
+                      or re.fullmatch(r'(main|sdk|subsdk\d+)_\d+\.c', low)):
+                      raise SystemExit(f'Private game file in workspace: {path}')
+                  if not (root / path).is_symlink():
+                      with (root / path).open('rb') as f:
+                          if f.read(4) == b'NSO0':
+                              raise SystemExit(f'Private NSO in workspace: {path}')
+          PY
+      - name: Prepare pinned dependencies
+        run: |
+          set -euo pipefail
+          parent=$(dirname "$GITHUB_WORKSPACE")
+          checkout() {
+            local path=$1 url=$2 revision=$3
+            if [[ ! -d "$path/.git" ]]; then
+              git init "$path"
+              git -C "$path" remote add origin "$url"
+            fi
+            git -C "$path" fetch --depth 1 origin "$revision"
+            git -C "$path" checkout --detach --force "$revision"
+          }
+          mkdir -p "$parent/forever"
+          checkout "$parent/forever/PS5_PayloadSDK" https://github.com/bizkut/ps5-forever-sdk.git \
+            "$(awk '$1 == "payload-sdk" { print $3 }' ps5/deps.lock)"
+          bash ps5/tools/setup-deps.sh
+          sudo apt-get install -y --no-install-recommends llvm-19-dev libclang-19-dev clang-19 libclang-cpp19-dev libllvmspirvlib-19-dev libclc-19-dev libclc-19 spirv-tools glslang-tools libdrm-dev libelf-dev libexpat1-dev libzstd-dev flex bison pkg-config
+          python3 -m pip install meson mako pyyaml packaging ply
+          sandbox="$GITHUB_WORKSPACE/.deps/ps5/radv-source/forever"
+          checkout "$sandbox/ps5-proton/ps5-wow" https://github.com/bizkut/ps5-forever.git \
+            "$(awk '$1 == "radv-recipe" { print $3 }' ps5/deps.lock)"
+          checkout "$sandbox/PS5_Vulkan" https://github.com/bizkut/ps5-forever-vulkan.git \
+            "$(awk '$1 == "radv-vulkan" { print $3 }' ps5/deps.lock)"
+          checkout "$sandbox/PS5_Mesa" https://github.com/bizkut/ps5-forever-mesa.git \
+            "$(awk '$1 == "radv-mesa" { print $3 }' ps5/deps.lock)"
+          mkdir -p "$sandbox/PS5_Vulkan/.deps/native" .deps/ps5/radv
+          ln -sfn "$GITHUB_WORKSPACE/.deps/ps5/ps5-payload-sdk" "$sandbox/PS5_Vulkan/.deps/native/ps5-payload-sdk"
+          radv_install="$GITHUB_WORKSPACE/.deps/ps5/radv-source/install-$(sha256sum ps5/tools/meson-radv.sh | cut -c1-16)"
+          PS5_RADV_REVISION="$(awk '$1 == "radv-mesa" { print $3 }' ps5/deps.lock)" \
+            PS5_RADV_INSTALL="$radv_install" \
+            PS5_RADV_SDK_MAP="$sandbox/PS5_Vulkan/.deps/native/ps5-payload-sdk" \
+            MESON="$GITHUB_WORKSPACE/ps5/tools/meson-radv.sh" \
+            LLVM_CONFIG="$(command -v llvm-config-19)" JOBS=4 \
+            python3 "$sandbox/ps5-proton/ps5-wow/ps5/radv/build-radv.py"
+          cp "$radv_install/lib/libvulkan_radeon.ps5.a" .deps/ps5/radv/
+          cp -a "$radv_install/include" .deps/ps5/radv/
+          sha256sum .deps/ps5/radv/libvulkan_radeon.ps5.a
+          pin=$(awk '$1 == "radv-archive" { sub(/^sha256:/, "", $3); print $3 }' ps5/deps.lock)
+          echo "$pin  .deps/ps5/radv/libvulkan_radeon.ps5.a" | sha256sum --check --strict
+          headers_pin=$(awk '$1 == "radv-headers" { sub(/^sha256:/, "", $3); print $3 }' ps5/deps.lock)
+          headers_hash=$(find .deps/ps5/radv/include -type f -printf '%P\n' | LC_ALL=C sort |
+            (cd .deps/ps5/radv/include && xargs -d '\n' sha256sum) | sha256sum | cut -d' ' -f1)
+          [[ "$headers_hash" == "$headers_pin" ]] || { echo 'RADV header cache mismatch' >&2; exit 1; }
+          cd .deps/ps5/radv
+          sha256sum libvulkan_radeon.ps5.a > archive.sha
+      - uses: actions/upload-artifact@v6
+        with:
+          name: radv
+          path: .deps/ps5/radv/
+          retention-days: 1
+  release:
+    needs: [llvm, graphics]
+    if: github.repository == 'modelbashir-create/SavageWind-PS5-14'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18-dev lld-18 libclang-rt-18-dev ninja-build nasm yasm rsync zstd cmake zlib1g-dev
+          df -h .
       - name: Refuse private game inputs and generated game code
         run: |
           python3 - <<'PY'
@@ -90,51 +264,19 @@ jobs:
           echo "$zlib_sha  $zlib/zlib.tar.gz" | sha256sum --check --strict
           tar -xzf "$zlib/zlib.tar.gz" -C "$zlib"
           bash ps5/tools/setup-deps.sh
-          sandbox="$GITHUB_WORKSPACE/.deps/ps5/radv-source/forever"
-          checkout "$sandbox/ps5-proton/ps5-wow" https://github.com/bizkut/ps5-forever.git \
-            "$(awk '$1 == "radv-recipe" { print $3 }' ps5/deps.lock)"
-          checkout "$sandbox/PS5_Vulkan" https://github.com/bizkut/ps5-forever-vulkan.git \
-            "$(awk '$1 == "radv-vulkan" { print $3 }' ps5/deps.lock)"
-          checkout "$sandbox/PS5_Mesa" https://github.com/bizkut/ps5-forever-mesa.git \
-            "$(awk '$1 == "radv-mesa" { print $3 }' ps5/deps.lock)"
-          mkdir -p "$sandbox/PS5_Vulkan/.deps/native" .deps/ps5/radv
-          ln -sfn "$GITHUB_WORKSPACE/.deps/ps5/ps5-payload-sdk" "$sandbox/PS5_Vulkan/.deps/native/ps5-payload-sdk"
-          radv_install="$GITHUB_WORKSPACE/.deps/ps5/radv-source/install-$(sha256sum ps5/tools/meson-radv.sh | cut -c1-16)"
-          PS5_RADV_REVISION="$(awk '$1 == "radv-mesa" { print $3 }' ps5/deps.lock)" \
-            PS5_RADV_INSTALL="$radv_install" \
-            PS5_RADV_SDK_MAP="$sandbox/PS5_Vulkan/.deps/native/ps5-payload-sdk" \
-            MESON="$GITHUB_WORKSPACE/ps5/tools/meson-radv.sh" \
-            LLVM_CONFIG="$(command -v llvm-config-19)" JOBS=8 \
-            python3 "$sandbox/ps5-proton/ps5-wow/ps5/radv/build-radv.py"
-          cp "$radv_install/lib/libvulkan_radeon.ps5.a" .deps/ps5/radv/
-          cp -a "$radv_install/include" .deps/ps5/radv/
-          sha256sum .deps/ps5/radv/libvulkan_radeon.ps5.a
-          pin=$(awk '$1 == "radv-archive" { sub(/^sha256:/, "", $3); print $3 }' ps5/deps.lock)
-          echo "$pin  .deps/ps5/radv/libvulkan_radeon.ps5.a" | sha256sum --check --strict
-          headers_pin=$(awk '$1 == "radv-headers" { sub(/^sha256:/, "", $3); print $3 }' ps5/deps.lock)
-          headers_hash=$(find .deps/ps5/radv/include -type f -printf '%P\n' | LC_ALL=C sort |
-            (cd .deps/ps5/radv/include && xargs -d '\n' sha256sum) | sha256sum | cut -d' ' -f1)
-          [[ "$headers_hash" == "$headers_pin" ]] || { echo 'RADV header cache mismatch' >&2; exit 1; }
-      - name: Build or reuse pinned LLVM
+      - uses: actions/cache/restore@v5
+        with:
+          path: build/ps5/llvm
+          key: ps5-llvm-18-v1-${{ hashFiles('ps5/deps.lock', 'ps5/tools/build-llvm-ps5.sh', 'ps5/patches/llvm*') }}
+          fail-on-cache-miss: true
+      - uses: actions/download-artifact@v6
+        with:
+          name: radv
+          path: .deps/ps5/radv
+      - name: Verify build inputs
         run: |
-          set -euo pipefail
-          llvm=build/ps5/llvm
-          key=$(cat ps5/tools/build-llvm-ps5.sh ps5/patches/llvm-18-ps5-*.patch ps5/deps.lock | sha256sum)
-          archive="$llvm/llvm-project-18.1.8.src.tar.xz"
-          source_sha=0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a
-          if [[ -f $llvm/.release-key && $(<"$llvm/.release-key") == "$key" && -f $llvm/.release-digests ]] &&
-             echo "$source_sha  $archive" | sha256sum --check --strict &&
-             sha256sum --check --strict "$llvm/.release-digests" &&
-             [[ -x $llvm/host/bin/llvm-config && -f $llvm/target/lib/libclangCodeGen.a ]]; then
-            echo 'Reusing digest-verified LLVM build'
-          else
-            rm -rf -- "$llvm/host" "$llvm/target"
-            bash ps5/tools/build-llvm-ps5.sh
-            (find "$llvm/host/lib" "$llvm/target/lib" -maxdepth 1 -name '*.a' -type f -print0;
-             printf '%s\0' "$llvm/host/bin/llvm-config" "$llvm/host/bin/llvm-tblgen" \
-               "$llvm/host/bin/clang-tblgen") | sort -z | xargs -0 sha256sum > "$llvm/.release-digests"
-            printf '%s\n' "$key" > "$llvm/.release-key"
-          fi
+          (cd build/ps5 && sha256sum --check --quiet llvm/llvm.sha)
+          (cd .deps/ps5/radv && sha256sum --check archive.sha)
       - name: Prepare host test dependencies
         run: |
           PYTHON=python3 bash ps5/tools/build-capstone-ps5.sh
@@ -185,37 +327,11 @@ jobs:
           echo "RELEASE_ARCHIVE=$archive" >> "$GITHUB_ENV"
       - name: Upload candidate
         if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@v6
         with:
+          retention-days: 7
           name: savagewind-ps5-candidate
           path: |
             build/ps5/releases/${{ env.RELEASE_ARCHIVE }}
             build/ps5/releases/SHA256SUMS
           if-no-files-found: error
-      - name: Publish release assets
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-
-          tag = os.environ['RELEASE_TAG']
-          text = Path('docs/RELEASING.md').read_text(encoding='utf-8')
-          start = f'<!-- release-notes:{tag}:start -->'
-          end = f'<!-- release-notes:{tag}:end -->'
-          if text.count(start) != 1 or text.count(end) != 1:
-              raise SystemExit(f'Missing or duplicate release notes markers for {tag}')
-          before, rest = text.split(start)
-          body, after = rest.split(end)
-          if end in before or start in after or not body.strip():
-              raise SystemExit(f'Invalid or empty release notes for {tag}')
-          Path(os.environ['RUNNER_TEMP'], 'ps5-release-notes.md').write_text(
-              body.strip() + '\n', encoding='utf-8')
-          PY
-          gh release create "$RELEASE_TAG" --verify-tag --title "Breath of the Wild PS5 $RELEASE_TAG" \
-            --notes-file "$RUNNER_TEMP/ps5-release-notes.md" \
-            "build/ps5/releases/SavageWind-PS5-${RELEASE_TAG}.zip" build/ps5/releases/SHA256SUMS
