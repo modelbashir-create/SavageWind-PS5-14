@@ -1769,6 +1769,57 @@ static uint32_t errno_result(void) {
     return MAKE_RESULT(2, 4000);
 }
 
+#ifdef __PROSPERO__
+// Backport 81849d7785. Broker calls return negative errno, while direct reads
+// set errno. Keep the deadline local to one operation (especially after O_EXCL).
+static bool save_retry(uint64_t deadline, int error, const char *op, const char *path, const char *dest) {
+    if (error == ENOENT || error == ENOTDIR || error == EEXIST || error == ENOTEMPTY)
+        return false;
+    if (error == EACCES || error == EBUSY || error == EPERM || error == EINTR ||
+        error == EAGAIN || error == ETXTBSY || error == EMFILE || error == ENFILE ||
+        error == ECONNREFUSED || error == ENOBUFS) {
+        uint64_t now = plat_now_ns();
+        if (now < deadline) {
+            uint64_t wake = now + 50000000ull;
+            plat_sleep_until_ns(wake < deadline ? wake : deadline);
+            if (plat_now_ns() < deadline) return true;
+        }
+    }
+    LOG("[fs] %s %s%s%s failed: errno=%d (%s)\n", op, path, dest ? " -> " : "", dest ? dest : "",
+        error, strerror(error));
+    return false;
+}
+
+#define SAVE_CALL(result, op, path, dest, call) do {                              \
+    uint64_t deadline_ns = plat_now_ns() + 30000000000ull;                        \
+    do { (result) = (call); }                                                     \
+    while ((result) < 0 && save_retry(deadline_ns, -(int)(result), op, path, dest)); \
+    if ((result) < 0) errno = -(int)(result);                                     \
+} while (0)
+
+static DIR *save_opendir(const char *path) {
+    uint64_t deadline = plat_now_ns() + 30000000000ull;
+    DIR *dir;
+    int error;
+    while (!(dir = data_opendir(path))) {
+        error = errno;
+        if (!save_retry(deadline, error, "opendir", path, NULL)) { errno = error; break; }
+    }
+    return dir;
+}
+
+static int save_open(const char *path) {
+    int fd = data_open(path, O_RDONLY);
+    return fd < 0 ? -errno : fd;
+}
+
+static int save_truncate(const char *path, int64_t size) {
+    int r;
+    SAVE_CALL(r, "truncate", path, NULL, size < 0 ? -EINVAL : rt_storage_truncate(path, (uint64_t)size));
+    return r;
+}
+#endif
+
 // The game closed the file's session: its host descriptor (a Windows handle each) and the copy of the save go.
 static void file_close(Service *s) {
     HostFile *f = s->state;
@@ -1818,8 +1869,17 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         if (strstr(f->path, "savedata"))
             LOG("[save] write %s off %lld size %lld <- guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)a->addr);
 #ifdef __PROSPERO__
-        ssize_t written = off < 0 || size < 0 ? -EINVAL : rt_storage_write(f->path, (void *)(uintptr_t)a->addr, (size_t)size, (uint64_t)off);
-        if (written != size) { errno = written < 0 ? (int)-written : EIO; resp->result = errno_result(); }
+        ssize_t written;
+        SAVE_CALL(written, "write", f->path, NULL, off < 0 || size < 0 ? -EINVAL :
+                  rt_storage_write(f->path, (void *)(uintptr_t)a->addr, (size_t)size, (uint64_t)off));
+        if (written < 0 || written != size) {
+            if (written >= 0) {
+                LOG("[fs] short write %s: errno=%d\n", f->path, EIO);
+                errno = EIO;
+            }
+            resp->result = errno_result();
+            break;
+        }
 #else
         if (pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off) < 0) resp->result = errno_result();
 #endif
@@ -1828,9 +1888,13 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
 #ifdef __PROSPERO__
-    case 2: { int r = rt_storage_fsync(f->path); if (r < 0) { errno = -r; resp->result = errno_result(); } break; }
-    case 3: { int64_t size = IN(int64_t, 0); int r = size < 0 ? -EINVAL : rt_storage_truncate(f->path, (uint64_t)size);
-              if (r < 0) { errno = -r; resp->result = errno_result(); } break; }
+    case 2: {
+        int r;
+        SAVE_CALL(r, "fsync", f->path, NULL, rt_storage_fsync(f->path));
+        if (r < 0) resp->result = errno_result();
+        break;
+    }
+    case 3: if (save_truncate(f->path, IN(int64_t, 0)) < 0) resp->result = errno_result(); break;
 #else
     case 2: fsync(f->fd); break;
     case 3: if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result(); break;
@@ -1882,7 +1946,11 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 1: {  // GetEntryCount
+#ifdef __PROSPERO__
+        DIR *scan = save_opendir(d->path);
+#else
         DIR *scan = data_opendir(d->path);
+#endif
         if (!scan) { resp->result = errno_result(); break; }
         int64_t n = 0;
         struct dirent *e;
@@ -1897,10 +1965,16 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 static int rm_rf(const char *p, bool keep_root) {
-    DIR *d = data_opendir(p);
 #ifdef __PROSPERO__
-    if (!d) { int r = rt_storage_unlink(p); if (r < 0) { errno = -r; return -1; } return 0; }
+    DIR *d = save_opendir(p);
+    if (!d) {
+        if (errno != ENOTDIR || keep_root) return -1;
+        int r;
+        SAVE_CALL(r, "unlink", p, NULL, rt_storage_unlink(p));
+        return r;
+    }
 #else
+    DIR *d = data_opendir(p);
     if (!d) return unlink(p);
 #endif
     struct dirent *e;
@@ -1917,7 +1991,8 @@ static int rm_rf(const char *p, bool keep_root) {
     closedir(d);
 #ifdef __PROSPERO__
     if (keep_root) return 0;
-    int r = rt_storage_rmdir(p);
+    int r;
+    SAVE_CALL(r, "rmdir", p, NULL, rt_storage_rmdir(p));
     if (r < 0) { errno = -r; return -1; }
     return 0;
 #else
@@ -1933,16 +2008,22 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
 #ifdef __PROSPERO__
     case 0: {  // CreateFile(option, size)
         int64_t size = IN(int64_t, 8);
-        int r = size < 0 ? -EINVAL : rt_storage_create_exclusive(p);
-        if (r == 0) r = rt_storage_truncate(p, (uint64_t)size);
-        if (r < 0) { errno = -r; resp->result = errno_result(); }
+        int r;
+        SAVE_CALL(r, "create", p, NULL, size < 0 ? -EINVAL : rt_storage_create_exclusive(p));
+        if (r == 0) r = save_truncate(p, size);
+        if (r < 0) resp->result = errno_result();
         break;
     }
     case 1: case 2: case 3: case 5: case 6: {
-        if (req->cmd == 5 || req->cmd == 6) host_path(fs, in_path(req, 1), p2, sizeof p2);
-        int r = req->cmd == 1 ? rt_storage_unlink(p) : req->cmd == 2 ? rt_storage_mkdir(p) :
-                req->cmd == 3 ? rt_storage_rmdir(p) : rt_storage_rename(p, p2);
-        if (r < 0) { errno = -r; resp->result = errno_result(); }
+        int r;
+        if (req->cmd == 1) SAVE_CALL(r, "unlink", p, NULL, rt_storage_unlink(p));
+        else if (req->cmd == 2) SAVE_CALL(r, "mkdir", p, NULL, rt_storage_mkdir(p));
+        else if (req->cmd == 3) SAVE_CALL(r, "rmdir", p, NULL, rt_storage_rmdir(p));
+        else {
+            host_path(fs, in_path(req, 1), p2, sizeof p2);
+            SAVE_CALL(r, "rename", p, p2, rt_storage_rename(p, p2));
+        }
+        if (r < 0) resp->result = errno_result();
         break;
     }
     case 4: if (rm_rf(p, false)) resp->result = errno_result(); break;
@@ -1974,16 +2055,18 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         uint32_t mode = IN(uint32_t, 0);
 #ifdef __PROSPERO__
         (void)mode;
-        int fd = data_open(p, O_RDONLY);
+        int fd;
+        SAVE_CALL(fd, "open", p, NULL, save_open(p));
 #else
         int fd = data_open(p, (mode & 2) ? O_RDWR : O_RDONLY);
 #endif
         if (fd < 0) {
             int error = errno;
             resp->result = errno_result();
-            LOG("[fs] open failed: %s (%s)\n", in_path(req, 0), strerror(error));
 #ifdef __PROSPERO__
             report_fd_exhaustion(error);
+#else
+            LOG("[fs] open failed: %s (%s)\n", in_path(req, 0), strerror(error));
 #endif
             break;
         }
@@ -2008,13 +2091,18 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 9: {  // OpenDirectory(mode)
+#ifdef __PROSPERO__
+        DIR *d = save_opendir(p);
+#else
         DIR *d = data_opendir(p);
+#endif
         if (!d) {
             int error = errno;
             resp->result = errno_result();
-            LOG("[fs] open failed: %s (%s)\n", in_path(req, 0), strerror(error));
 #ifdef __PROSPERO__
             report_fd_exhaustion(error);
+#else
+            LOG("[fs] open failed: %s (%s)\n", in_path(req, 0), strerror(error));
 #endif
             break;
         }
@@ -2045,8 +2133,9 @@ static Service *open_host_fs(const char *sub) {
     if (benchmark_save_dir()) g_save_dir = benchmark_save_dir();                   // (so does the benchmark)
     snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub);
 #ifdef __PROSPERO__
-    int r = rt_storage_mkdirs(fs->root);
-    if (r < 0) LOG("[fs] cannot create save directory %s: %d\n", fs->root, -r);
+    int r;
+    SAVE_CALL(r, "mkdirs", fs->root, NULL, rt_storage_mkdirs(fs->root));
+#undef SAVE_CALL
 #else
     char cmd[1200];
     snprintf(cmd, sizeof cmd, "%s", fs->root);
